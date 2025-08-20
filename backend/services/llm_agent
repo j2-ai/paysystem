@@ -1,0 +1,111 @@
+import os
+import traceback
+import logging
+from typing import Any, Dict, Optional
+
+import httpx
+from fastapi import FastAPI, Request, Header, HTTPException
+from pydantic import BaseModel, Field
+import uvicorn
+
+# LLM 모듈 import
+from services.llm_agent import handle_user_reply
+
+# ------------------ Config ------------------
+with open(r"C:\Users\diva\PycharmProjects\Trelegram\BOT_API", "r", encoding="utf-8") as f:
+    BOT_TOKEN = f.read().strip()
+
+SECRET_TOKEN = "jung"
+API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+FILE_API_URL = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
+
+# ------------------ App ------------------
+app = FastAPI(title="Telegram Bot with LLM Agent")
+
+# ------------------ Logging ------------------
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("bot")
+
+# ------------------ Telegram helpers ------------------
+async def tg_send_message(chat_id: int, text: str) -> None:
+    """텔레그램 텍스트 전송"""
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.post(f"{API_URL}/sendMessage",
+                                json={"chat_id": chat_id, "text": text})
+            r.raise_for_status()
+    except Exception:
+        log.error("tg_send_message exception:\n%s", traceback.format_exc())
+
+
+# ------------------ Models ------------------
+class Chat(BaseModel):
+    id: int
+
+class FromUser(BaseModel):
+    id: int
+    is_bot: Optional[bool] = None
+    first_name: Optional[str] = None
+    username: Optional[str] = None
+
+class Message(BaseModel):
+    message_id: int
+    from_: Optional[FromUser] = Field(default=None, alias="from")
+    chat: Chat
+    text: Optional[str] = None
+
+class Update(BaseModel):
+    update_id: int
+    message: Optional[Message] = None
+    edited_message: Optional[Message] = None
+
+# ------------------ Webhook ------------------
+@app.post("/webhook/telegram")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
+):
+    try:
+        # 1) Secret
+        if x_telegram_bot_api_secret_token != SECRET_TOKEN:
+            raise HTTPException(status_code=401, detail="Invalid secret token")
+
+        # 2) Parse payload
+        payload: Dict[str, Any] = await request.json()
+        log.info("incoming: %s", payload)
+
+        update = Update.model_validate(payload)
+        msg = update.message or update.edited_message
+        if not msg:
+            return {"ok": True}
+
+        chat_id = msg.chat.id
+
+        # 3) 텍스트 처리
+        if msg.text:
+            text = (msg.text or "").strip()
+
+            # /start 명령어 처리
+            if text.startswith("/start"):
+                await tg_send_message(chat_id,
+                    "안녕하세요 🙌\n오늘 하루를 여는 음료를 선택해 보세요 ☕\n"
+                    "예: '아이스 아메리카노', '오트라떼 먹을래', '아샷추 주세요'"
+                )
+                return {"ok": True}
+
+            # LLM 주문 핸들러 호출
+            await handle_user_reply(text, chat_id, tg_send_message)
+
+        return {"ok": True}
+
+    except Exception:
+        log.error("webhook exception:\n%s", traceback.format_exc())
+        return {"ok": True}
+
+# ------------------ Health ------------------
+@app.get("/")
+def root():
+    return {"status": "up"}
+
+if __name__ == "__main__":
+    uvicorn.run("bot:app", host="0.0.0.0", port=8000, reload=True)
